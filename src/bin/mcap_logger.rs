@@ -7,9 +7,9 @@ use prost_reflect::ReflectMessage;
 use std::{borrow::Cow, collections::BTreeMap, fs, io::BufWriter, sync::Arc, time::SystemTime};
 use tokio::{select, signal};
 use tracing::info;
-use zenoh::{config::Config, prelude::r#async::*};
+use zenoh::Config;
 
-use rplidar_zenoh_driver::{foxglove, setup_tracing};
+use rplidar_zenoh_driver::{foxglove, setup_tracing, ErrorWrapper};
 
 #[derive(Parser, Debug)]
 #[command()]
@@ -53,37 +53,28 @@ async fn main() -> anyhow::Result<()> {
 
     let mut zenoh_config = Config::default();
     if !args.listen.is_empty() {
-        zenoh_config.listen.endpoints = args
-            .listen
-            .iter()
-            .map(|endpoint| endpoint.parse().unwrap())
-            .collect();
-        info!(listen_endpoints= ?zenoh_config.listen.endpoints, "Configured listening endpoints");
+        zenoh_config
+            .insert_json5("listen/endpoints", &serde_json::to_string(&args.listen)?)
+            .map_err(ErrorWrapper::ZenohError)?;
+        info!(listen_endpoints= ?args.listen, "Configured listening endpoints");
     }
 
     if !args.connect.is_empty() {
-        zenoh_config.connect.endpoints = args
-            .connect
-            .iter()
-            .map(|endpoint| endpoint.parse().unwrap())
-            .collect();
-        info!(connect_endpoints= ?zenoh_config.connect.endpoints, "Configured connect endpoints");
+        zenoh_config
+            .insert_json5("connect/endpoints", &serde_json::to_string(&args.connect)?)
+            .map_err(ErrorWrapper::ZenohError)?;
+        info!(connect_endpoints= ?args.connect, "Configured connect endpoints");
     }
 
-    let zenoh_session = zenoh::open(zenoh_config).res().await.unwrap();
+    let zenoh_session = zenoh::open(zenoh_config).await.unwrap();
     info!("Started zenoh session");
 
     let scan_topic = format!("{}/{}", args.prefix, args.scan_topic);
-    let laser_scan_subscriber = zenoh_session
-        .declare_subscriber(&scan_topic)
-        .res()
-        .await
-        .unwrap();
+    let laser_scan_subscriber = zenoh_session.declare_subscriber(&scan_topic).await.unwrap();
 
     let point_cloud_topic = format!("{}/{}", args.prefix, args.cloud_topic);
     let point_cloud_subscriber = zenoh_session
         .declare_subscriber(&point_cloud_topic)
-        .res()
         .await
         .unwrap();
 
@@ -104,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
                 laser_scan_counter+= 1;
                 let now = SystemTime::now();
                 let time_nanos = system_time_to_nanos(&now);
-                let payload: Vec<u8> = sample.value.try_into()?;
+                let payload = sample.payload().to_bytes();
                 out.write_to_known_channel(
                     &MessageHeader {
                         channel_id: laser_scan_channel_id,
@@ -124,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
                 point_cloud_counter+= 1;
                 let now = SystemTime::now();
                 let time_nanos = system_time_to_nanos(&now);
-                let payload: Vec<u8> = sample.value.try_into()?;
+                let payload = sample.payload().to_bytes();
                 out.write_to_known_channel(
                     &MessageHeader {
                         channel_id: point_cloud_channel_id,
