@@ -1,12 +1,11 @@
 use clap::Parser;
 use foxglove_ws::{Channel, FoxgloveWebSocket};
 use mcap::records::system_time_to_nanos;
-use prost::Message;
 use prost_reflect::ReflectMessage;
-use std::{net::SocketAddr, sync::Arc, time::SystemTime};
+use std::{net::SocketAddr, time::SystemTime};
 use tokio::signal;
 use tracing::{error, info};
-use zenoh::{config::Config, prelude::r#async::*, subscriber::FlumeSubscriber};
+use zenoh::{handlers::FifoChannelHandler, pubsub::Subscriber, sample::Sample, Config, Session};
 
 use rplidar_zenoh_driver::{foxglove, setup_tracing, ErrorWrapper};
 
@@ -29,11 +28,11 @@ struct Args {
 
     /// Endpoints to connect to.
     #[clap(short = 'e', long)]
-    connect: Vec<zenoh_config::EndPoint>,
+    connect: Vec<zenoh::config::EndPoint>,
 
     /// Endpoints to listen on.
     #[clap(long)]
-    listen: Vec<zenoh_config::EndPoint>,
+    listen: Vec<zenoh::config::EndPoint>,
 
     /// foxglove bind address
     #[clap(long, default_value = "0.0.0.0:8765")]
@@ -55,19 +54,21 @@ async fn main() -> anyhow::Result<()> {
     // configure zenoh
     let mut zenoh_config = Config::default();
     if !args.listen.is_empty() {
-        zenoh_config.listen.endpoints.clone_from(&args.listen);
-        info!(listen_endpoints= ?zenoh_config.listen.endpoints, "Configured listening endpoints");
+        zenoh_config
+            .insert_json5("listen/endpoints", &serde_json::to_string(&args.listen)?)
+            .map_err(ErrorWrapper::ZenohError)?;
+        info!(listen_endpoints= ?args.listen, "Configured listening endpoints");
     }
     if !args.connect.is_empty() {
-        zenoh_config.connect.endpoints.clone_from(&args.connect);
-        info!(connect_endpoints= ?zenoh_config.connect.endpoints, "Configured connect endpoints");
+        zenoh_config
+            .insert_json5("connect/endpoints", &serde_json::to_string(&args.connect)?)
+            .map_err(ErrorWrapper::ZenohError)?;
+        info!(connect_endpoints= ?args.connect, "Configured connect endpoints");
     }
 
     let zenoh_session = zenoh::open(zenoh_config)
-        .res()
         .await
         .map_err(ErrorWrapper::ZenohError)?;
-    let zenoh_session = zenoh_session.into_arc();
     info!("Started zenoh session");
 
     let scan_topic = format!("{}/{}", args.prefix, args.scan_topic)
@@ -100,14 +101,13 @@ async fn main() -> anyhow::Result<()> {
 
 async fn start_proto_subscriber(
     topic: &str,
-    zenoh_session: Arc<Session>,
+    zenoh_session: Session,
     foxglove_server: &FoxgloveWebSocket,
     protobuf: &dyn ReflectMessage,
 ) -> anyhow::Result<()> {
     info!(topic, "Starting proto subscriber");
     let zenoh_subscriber = zenoh_session
         .declare_subscriber(topic)
-        .res()
         .await
         .map_err(ErrorWrapper::ZenohError)?;
 
@@ -117,10 +117,12 @@ async fn start_proto_subscriber(
         let topic = topic.to_owned();
         async move {
             loop {
-                if let Err(err) =
-                    zenoh_listener_loop(&topic, &zenoh_subscriber, &foxglove_channel).await
-                {
-                    error!(?topic, ?err, "Zenoh listener failed");
+                match zenoh_listener_loop(&topic, &zenoh_subscriber, &foxglove_channel).await {
+                    Ok(()) => {
+                        info!(?topic, "Zenoh subscriber closed, stopping listener");
+                        break;
+                    }
+                    Err(err) => error!(?topic, ?err, "Zenoh listener failed"),
                 }
             }
         }
@@ -130,22 +132,17 @@ async fn start_proto_subscriber(
 
 async fn zenoh_listener_loop(
     topic: &str,
-    zenoh_subscriber: &FlumeSubscriber<'_>,
+    zenoh_subscriber: &Subscriber<FifoChannelHandler<Sample>>,
     foxglove_channel: &Channel,
 ) -> anyhow::Result<()> {
     let mut message_counter = 0;
-    loop {
-        let sample = zenoh_subscriber.recv_async().await?;
+    // recv only fails once the subscriber's channel is closed (session shut down),
+    // so treat that as a clean exit instead of an error to retry
+    while let Ok(sample) = zenoh_subscriber.recv_async().await {
         message_counter += 1;
         let now = SystemTime::now();
         let time_nanos = system_time_to_nanos(&now);
-        let payload = if let Ok(blob) = TryInto::<Vec<u8>>::try_into(&sample.value) {
-            blob
-        } else if let Ok(text) = TryInto::<String>::try_into(&sample.value) {
-            text.encode_to_vec()
-        } else {
-            anyhow::bail!("Failed to convert message type");
-        };
+        let payload = sample.payload().to_bytes();
         foxglove_channel.send(time_nanos, &payload).await?;
 
         if message_counter % 20 == 0 {
@@ -155,6 +152,7 @@ async fn zenoh_listener_loop(
             );
         }
     }
+    Ok(())
 }
 
 const PROTOBUF_ENCODING: &str = "protobuf";
@@ -183,7 +181,7 @@ const JSON_ENCODING: &str = "json";
 #[allow(dead_code)]
 async fn start_json_subscriber(
     topic: &str,
-    zenoh_session: Arc<Session>,
+    zenoh_session: Session,
     foxglove_server: &FoxgloveWebSocket,
     type_name: &str,
     json_schema: &str,
@@ -192,7 +190,6 @@ async fn start_json_subscriber(
     info!(topic, "Starting json subscriber");
     let zenoh_subscriber = zenoh_session
         .declare_subscriber(topic)
-        .res()
         .await
         .map_err(ErrorWrapper::ZenohError)?;
     let foxglove_channel = foxglove_server
@@ -215,7 +212,7 @@ async fn start_json_subscriber(
                 message_counter += 1;
                 let now = SystemTime::now();
                 let time_nanos = system_time_to_nanos(&now);
-                let payload: Vec<u8> = sample.value.try_into().unwrap();
+                let payload = sample.payload().to_bytes();
                 foxglove_channel.send(time_nanos, &payload).await.unwrap();
 
                 if message_counter % 20 == 0 {

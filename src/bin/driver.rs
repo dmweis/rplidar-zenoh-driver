@@ -11,11 +11,11 @@ use std::{
 };
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tracing::{error, info, log::warn};
-use zenoh::{config::Config, prelude::r#async::*};
+use zenoh::Config;
 
 use rplidar_zenoh_driver::{
     foxglove, rp_lidar_projected_points_to_foxglove_point_cloud, setup_tracing,
-    system_time_to_proto_time, RpLidarProjectedPoint,
+    system_time_to_proto_time, ErrorWrapper, RpLidarProjectedPoint,
 };
 
 #[derive(Parser, Debug)]
@@ -66,29 +66,24 @@ async fn main() -> anyhow::Result<()> {
 
     let mut zenoh_config = Config::default();
     if !args.listen.is_empty() {
-        zenoh_config.listen.endpoints = args
-            .listen
-            .iter()
-            .map(|endpoint| endpoint.parse().unwrap())
-            .collect();
+        zenoh_config
+            .insert_json5("listen/endpoints", &serde_json::to_string(&args.listen)?)
+            .map_err(ErrorWrapper::ZenohError)?;
     }
 
     if !args.connect.is_empty() {
-        zenoh_config.connect.endpoints = args
-            .connect
-            .iter()
-            .map(|endpoint| endpoint.parse().unwrap())
-            .collect();
+        zenoh_config
+            .insert_json5("connect/endpoints", &serde_json::to_string(&args.connect)?)
+            .map_err(ErrorWrapper::ZenohError)?;
     }
 
-    let zenoh_session = zenoh::open(zenoh_config).res().await.unwrap().into_arc();
+    let zenoh_session = zenoh::open(zenoh_config).await.unwrap();
 
     let state_topic = format!("{}/state", args.prefix)
         .trim_matches('/')
         .to_owned();
     let subscriber = zenoh_session
         .declare_subscriber(&state_topic)
-        .res()
         .await
         .unwrap();
 
@@ -97,7 +92,6 @@ async fn main() -> anyhow::Result<()> {
         .to_owned();
     let laser_scan_publisher = zenoh_session
         .declare_publisher(laser_scan_topic)
-        .res()
         .await
         .unwrap();
 
@@ -106,7 +100,6 @@ async fn main() -> anyhow::Result<()> {
         .to_owned();
     let point_cloud_publisher = zenoh_session
         .declare_publisher(point_cloud_topic)
-        .res()
         .await
         .unwrap();
 
@@ -127,8 +120,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         loop {
             if let Ok(sample) = subscriber.recv_async().await {
-                info!("Received message: {}", sample);
-                if let Ok(message) = TryInto::<String>::try_into(&sample.value) {
+                info!("Received message: {:?}", sample);
+                if let Ok(message) = sample.payload().try_to_string() {
                     info!("Message: {}", message);
                     let lidar_command_on = message.to_lowercase().ends_with("on");
                     if lidar_command_on {
@@ -139,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
                         should_lidar_run.store(false, Ordering::Relaxed);
                     }
                 } else {
-                    warn!("Failed to parse message: {:?}", sample.value);
+                    warn!("Failed to parse message: {:?}", sample.payload());
                 }
             }
         }
@@ -176,7 +169,6 @@ async fn main() -> anyhow::Result<()> {
 
         laser_scan_publisher
             .put(laser_scan.encode_to_vec())
-            .res()
             .await
             .unwrap();
 
@@ -202,7 +194,6 @@ async fn main() -> anyhow::Result<()> {
 
         point_cloud_publisher
             .put(point_cloud.encode_to_vec())
-            .res()
             .await
             .unwrap();
     }
